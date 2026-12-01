@@ -48,12 +48,7 @@ final class AppModel: ObservableObject, SchedulerContext {
 
         let known: [KnownLight] = store.load(.lights, default: [])
         let userScenes: [HueScene] = store.load(.scenes, default: [])
-        let loadedSchedules: [Schedule] = store.load(.schedules, default: [])
-        let schedules: [Schedule] = loadedSchedules.map {
-            var s = $0
-            s.targets = []
-            return s
-        }
+        let schedules: [Schedule] = store.load(.schedules, default: [])
         var settings: AppSettings = store.load(.settings, default: AppSettings())
         settings.launchAtLogin = PowerManagement.LoginItem.isEnabled
 
@@ -740,7 +735,6 @@ final class AppModel: ObservableObject, SchedulerContext {
     // today doesn't count as a missed occurrence inside the grace window and fire immediately.
     func addSchedule(_ schedule: Schedule) {
         var armed = schedule
-        armed.targets = []
         armed.lastFired = Date()
         schedules.append(armed)
         scheduler.schedulesDidChange()
@@ -748,7 +742,6 @@ final class AppModel: ObservableObject, SchedulerContext {
 
     func updateSchedule(_ schedule: Schedule) {
         var updated = schedule
-        updated.targets = []
         if let index = schedules.firstIndex(where: { $0.id == schedule.id }) {
             if schedules[index].trigger != updated.trigger || schedules[index].action != updated.action {
                 updated.lastFired = Date()
@@ -879,7 +872,7 @@ final class AppModel: ObservableObject, SchedulerContext {
     // MARK: - SchedulerContext
 
     func lights(for schedule: Schedule) -> [HueLight] {
-        lights
+        schedule.targets.isEmpty ? lights : lights.filter { schedule.targets.contains($0.id) }
     }
 
     func resolve(_ target: LightTarget, for light: HueLight, index: Int) -> LightState? {

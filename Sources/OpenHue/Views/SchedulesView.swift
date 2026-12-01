@@ -16,18 +16,12 @@ struct SchedulesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HueInfoCallout("Mac schedules run here (Mac awake, OpenHue open, bulbs in range). Bulb schedules live in the bulbs and fire on their own.") {
+            HueInfoCallout("Mac schedules run here (Mac awake, OpenHue open, bulbs in range). Bulb schedules live in the bulb and fire on their own.") {
                 SettingsLink { Text("Settings…") }
                     .controlSize(.small)
             }
             .padding([.horizontal, .top], 16)
             .padding(.bottom, 8)
-
-            if !model.lights.isEmpty {
-                LinkedBulbsBanner(lights: model.lights)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-            }
 
             if model.schedules.isEmpty && model.lights.isEmpty {
                 EmptyStateView("No Schedules", systemImage: "clock",
@@ -191,7 +185,12 @@ extension SchedulesView {
         }
 
         private var targetsSummary: String {
-            model.lights.count > 1 ? "All bulbs linked (\(model.lights.count))" : "All bulbs linked"
+            if schedule.targets.isEmpty { return "All lights" }
+            let names = schedule.targets
+                .compactMap { model.light(id: $0)?.name }
+                .sorted()
+            if names.isEmpty { return "Unknown lights" }
+            return names.joined(separator: ", ")
         }
     }
 }
@@ -296,6 +295,8 @@ struct ScheduleEditorView: View {
     @State private var days: Set<Weekday>
     @State private var time: Date
     @State private var onceDate: Date
+    @State private var allLights: Bool
+    @State private var targets: Set<UUID>
     @State private var actionKind: ActionKind
     @State private var targetKind: TargetKind
     @State private var sceneID: UUID
@@ -379,6 +380,8 @@ struct ScheduleEditorView: View {
         _days = State(initialValue: days)
         _time = State(initialValue: time)
         _onceDate = State(initialValue: onceDate)
+        _allLights = State(initialValue: base.targets.isEmpty)
+        _targets = State(initialValue: base.targets)
         _actionKind = State(initialValue: actionKind)
         _targetKind = State(initialValue: targetKind)
         _sceneID = State(initialValue: sceneID)
@@ -415,16 +418,20 @@ struct ScheduleEditorView: View {
                     }
                 }
 
-                Section("Bulbs") {
-                    LabeledContent {
+                Section("Lights") {
+                    Toggle("All lights", isOn: $allLights)
+                    if !allLights {
                         if model.lights.isEmpty {
-                            Text("No bulbs paired yet").foregroundStyle(.secondary)
-                        } else {
-                            Text(model.lights.map(\.name).joined(separator: " + "))
-                                .foregroundStyle(.secondary)
+                            Text("No lights added yet.").foregroundStyle(.secondary)
                         }
-                    } label: {
-                        Label("All bulbs linked", systemImage: "link")
+                        ForEach(model.lights) { light in
+                            Toggle(light.name, isOn: Binding(
+                                get: { targets.contains(light.id) },
+                                set: { on in
+                                    if on { targets.insert(light.id) } else { targets.remove(light.id) }
+                                }
+                            ))
+                        }
                     }
                 }
 
@@ -585,13 +592,13 @@ struct ScheduleEditorView: View {
         var schedule = existing ?? Schedule(name: trimmedName, trigger: trigger, action: action)
         schedule.name = trimmedName
         schedule.trigger = trigger
-        schedule.targets = []
+        schedule.targets = allLights ? [] : targets
         schedule.action = action
         return schedule
     }
 
     private var canSave: Bool {
-        !trimmedName.isEmpty && (triggerKind == .once || !days.isEmpty)
+        !trimmedName.isEmpty && (triggerKind == .once || !days.isEmpty) && (allLights || !targets.isEmpty)
     }
 
     private var nextFirePreview: String {
