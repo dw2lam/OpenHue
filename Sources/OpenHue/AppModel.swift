@@ -35,6 +35,7 @@ final class AppModel: ObservableObject, SchedulerContext {
     /// Per-light `objectWillChange` forwarders, keyed by light id (rebuilt whenever the list changes).
     private var lightCancellables: [UUID: AnyCancellable] = [:]
     private var alarmCancellables: [UUID: AnyCancellable] = [:]
+    private var fullTableLights: Set<UUID> = []
     private var pendingSaves: [Store.File: Task<Void, Never>] = [:]
     private var sleepAssertion: PowerManagement.SleepAssertion?
     private var wakeObserver: PowerManagement.WakeObserver?
@@ -141,12 +142,20 @@ final class AppModel: ObservableObject, SchedulerContext {
                 self?.fadeRunner.cancel(light: light)
                 self?.appEffects.cancel(light: light)
             }
+            light.alarms.onTableFull = { [weak self, weak light] in
+                guard let self, let light else { return }
+                self.fullTableLights.insert(light.id)
+            }
             forwarders[light.id] = light.objectWillChange
                 .sink { [weak self] _ in self?.objectWillChange.send() }
             alarmWatchers[light.id] = light.alarms.$alarms
                 .sink { [weak self, weak light] alarms in
                     guard let self, let light else { return }
                     self.rearmRepeatingAlarms(alarms, on: light)
+                    Task { @MainActor [weak self, weak light] in
+                        guard let self, let light else { return }
+                        self.syncRepeatingSchedules(on: light)
+                    }
                 }
         }
         lightCancellables = forwarders
@@ -171,6 +180,335 @@ final class AppModel: ObservableObject, SchedulerContext {
     func deleteOnBulbAlarm(_ alarm: HueAlarm, on light: HueLight) {
         setRepeating(alarm.uuid, false)
         light.alarms.delete(alarm)
+    }
+
+    /// Creates one linked on-bulb alarm (sharing the same UUID) across every ready bulb.
+    func createLinkedOnBulbAlarm(name: String, fireAt: Date, turnOn: Bool, brightness: UInt8, warmthKelvin: Double, fadeSeconds: TimeInterval, repeatsDaily: Bool) {
+        let sharedUUID = UUID()
+        if repeatsDaily { setRepeating(sharedUUID, true) }
+        let targets = readyLights.filter { $0.alarms.status != .unsupported }
+        let repeatingUUIDs = Set(settings.repeatingBulbSchedules.flatMap(\.slotUUIDs))
+        hueLog("Linked on-bulb alarm “\(name)” → \(targets.count) bulb(s), fires \(fireAt)\(repeatsDaily ? ", re-armed daily" : "")")
+        for light in targets {
+            if light.alarms.alarms.count >= Self.maxSlotsPerBulb,
+               let farthestRepeating = light.alarms.alarms
+                .filter({ repeatingUUIDs.contains($0.uuid) })
+                .max(by: { $0.fireAt < $1.fireAt }) {
+                light.alarms.delete(farthestRepeating)
+                fullTableLights.remove(light.id)
+            }
+            let action: HueAlarm.Action
+            if turnOn {
+                let mireds = HueWire.clampMireds(ColorMath.mireds(fromKelvin: warmthKelvin), max: light.maxMireds)
+                action = HueAlarm.lightStateAction(on: true, brightness: brightness, color: .ct(mireds: mireds),
+                                                   transition: fadeSeconds > 0 ? fadeSeconds : nil)
+            } else {
+                action = HueAlarm.lightStateAction(on: false, transition: fadeSeconds > 0 ? fadeSeconds : nil)
+            }
+            let alarm = HueAlarm(id: HueAlarm.Request.createID, flagA: 0, isEnabled: true, kind: 0,
+                                 fireAt: fireAt, action: action, uuid: sharedUUID, marker: 1,
+                                 trailer: .none, name: name, trailing: 1)
+            light.alarms.create(alarm)
+        }
+    }
+
+    func setLinkedOnBulbAlarmEnabled(_ uuid: UUID, enabled: Bool) {
+        let source = lights.compactMap { $0.alarms.alarms.first(where: { $0.uuid == uuid }) }.first
+        for light in readyLights where light.alarms.status != .unsupported {
+            let matching = light.alarms.alarms.filter { $0.uuid == uuid }
+            if matching.isEmpty {
+                if let source {
+                    var copy = adaptedAlarm(source, for: light)
+                    copy.isEnabled = enabled
+                    copy.trailing = enabled ? 1 : 0
+                    light.alarms.create(copy)
+                }
+            } else {
+                for alarm in matching {
+                    light.alarms.setEnabled(alarm, enabled)
+                }
+            }
+        }
+    }
+
+    func setLinkedOnBulbAlarmRepeating(_ uuid: UUID, repeating: Bool) {
+        updateSettings {
+            if repeating { $0.repeatingBulbAlarms.insert(uuid) }
+            else { $0.repeatingBulbAlarms.remove(uuid) }
+        }
+        if repeating {
+            for light in readyLights {
+                rearmRepeatingAlarms(light.alarms.alarms, on: light)
+            }
+        }
+    }
+
+    func syncLinkedOnBulbAlarm(_ uuid: UUID) {
+        guard let source = lights.compactMap({ $0.alarms.alarms.first(where: { $0.uuid == uuid }) }).first else { return }
+        for light in readyLights where light.alarms.status != .unsupported {
+            guard !light.alarms.alarms.contains(where: { $0.uuid == uuid }) else { continue }
+            let copy = adaptedAlarm(source, for: light)
+            hueLog("Syncing on-bulb alarm “\(source.name)” → \(light.name)")
+            light.alarms.create(copy)
+        }
+    }
+
+    private func adaptedAlarm(_ source: HueAlarm, for light: HueLight, now: Date = Date()) -> HueAlarm {
+        var copy = source
+        copy.id = HueAlarm.Request.createID
+        copy.trailing = copy.isEnabled ? 1 : 0
+        // Hue bulbs reject creating an alarm whose fireAt is in the past (status 2).
+        var next = copy.fireAt
+        let minFuture = now.addingTimeInterval(60)
+        while next <= minFuture {
+            next = next.addingTimeInterval(24 * 3600)
+        }
+        copy.fireAt = next
+        if case .lightState(let tlv) = copy.action {
+            let state = LightState.decode(combined: tlv, into: LightState(on: true, brightness: 254, color: .ct(mireds: 367)))
+            let adapted = adapt(state, for: light)
+            if adapted.color != state.color {
+                let parsed = HueTLV.parse(tlv)
+                let effect = parsed[0x06]?.first.flatMap(HueEffect.init(rawValue:))
+                let speed = parsed[0x08]?.first
+                copy.action = HueAlarm.lightStateAction(
+                    on: adapted.on,
+                    brightness: adapted.on ? adapted.brightness : nil,
+                    color: adapted.on ? adapted.color : nil,
+                    transition: source.transitionSeconds,
+                    effect: effect,
+                    speed: speed
+                )
+            }
+        }
+        return copy
+    }
+
+    func deleteLinkedOnBulbAlarm(_ uuid: UUID) {
+        setRepeating(uuid, false)
+        for light in readyLights {
+            for alarm in light.alarms.alarms where alarm.uuid == uuid {
+                light.alarms.delete(alarm)
+            }
+        }
+    }
+
+    func refreshAllOnBulbAlarms() {
+        fullTableLights.removeAll()
+        for light in readyLights where light.alarms.status != .unsupported {
+            light.alarms.refresh()
+        }
+    }
+
+    // MARK: - Multi-day repeating on-bulb schedules
+
+    private static let maxSlotsPerBulb = 9
+
+    /// Creates either a multi-day repeating on-bulb schedule (pre-loaded across ready bulbs) or a
+    /// single one-shot linked on-bulb alarm.
+    func createLinkedOnBulbSchedule(
+        name: String,
+        hour: Int,
+        minute: Int,
+        turnOn: Bool,
+        brightness: UInt8,
+        warmthKelvin: Double,
+        fadeSeconds: TimeInterval,
+        repeatsForever: Bool
+    ) {
+        let schedule = RepeatingBulbSchedule(
+            name: name,
+            hour: hour,
+            minute: minute,
+            turnOn: turnOn,
+            brightness: brightness,
+            warmthKelvin: warmthKelvin,
+            fadeSeconds: fadeSeconds,
+            isEnabled: true,
+            slotUUIDs: []
+        )
+        if repeatsForever {
+            updateSettings { $0.repeatingBulbSchedules.append(schedule) }
+            let targets = readyLights.filter { $0.alarms.status != .unsupported }
+            hueLog("Repeating on-bulb schedule “\(name)” (\(hour):\(String(format: "%02d", minute))) → pre-loading onto \(targets.count) bulb(s)")
+            for light in targets {
+                fullTableLights.remove(light.id)
+                syncRepeatingSchedules(on: light)
+            }
+        } else {
+            guard let fireAt = schedule.upcomingOccurrences(count: 1).first else { return }
+            createLinkedOnBulbAlarm(
+                name: name,
+                fireAt: fireAt,
+                turnOn: turnOn,
+                brightness: brightness,
+                warmthKelvin: warmthKelvin,
+                fadeSeconds: fadeSeconds,
+                repeatsDaily: false
+            )
+        }
+    }
+
+    func setRepeatingBulbScheduleEnabled(_ scheduleID: UUID, enabled: Bool) {
+        guard let existing = settings.repeatingBulbSchedules.first(where: { $0.id == scheduleID }) else { return }
+        updateSettings { settings in
+            guard let index = settings.repeatingBulbSchedules.firstIndex(where: { $0.id == scheduleID }) else { return }
+            settings.repeatingBulbSchedules[index].isEnabled = enabled
+        }
+        let targets = readyLights.filter { $0.alarms.status != .unsupported }
+        if enabled {
+            for light in targets {
+                fullTableLights.remove(light.id)
+                syncRepeatingSchedules(on: light)
+            }
+        } else {
+            let uuids = existing.slotUUIDs
+            for light in targets {
+                for alarm in light.alarms.alarms where uuids.contains(alarm.uuid) {
+                    light.alarms.delete(alarm)
+                }
+                fullTableLights.remove(light.id)
+            }
+        }
+    }
+
+    func deleteRepeatingBulbSchedule(_ scheduleID: UUID) {
+        guard let schedule = settings.repeatingBulbSchedules.first(where: { $0.id == scheduleID }) else { return }
+        let uuids = schedule.slotUUIDs
+        updateSettings {
+            $0.repeatingBulbSchedules.removeAll { $0.id == scheduleID }
+            $0.repeatingBulbAlarms.subtract(uuids)
+            $0.deletedRepeatingSlotUUIDs.formUnion(uuids)
+        }
+        for light in readyLights where light.alarms.status != .unsupported {
+            for alarm in light.alarms.alarms where uuids.contains(alarm.uuid) {
+                light.alarms.delete(alarm)
+            }
+            fullTableLights.remove(light.id)
+        }
+    }
+
+    /// Reconciles `light`'s on-bulb alarm slots against `settings.repeatingBulbSchedules`: deletes
+    /// disabled, fired, stale, or duplicate slots, then pre-loads upcoming occurrences round-robin
+    /// across enabled schedules up to `maxSlotsPerBulb`.
+    func syncRepeatingSchedules(on light: HueLight) {
+        guard light.connection.isReady, light.alarms.status != .unsupported else { return }
+        guard !light.alarms.isBusy, light.alarms.lastRefreshed != nil else { return }
+
+        let currentAlarms = light.alarms.alarms
+        let pendingDeletes = settings.deletedRepeatingSlotUUIDs
+        let allScheduleUUIDs = Set(settings.repeatingBulbSchedules.flatMap(\.slotUUIDs))
+
+        if !pendingDeletes.isEmpty {
+            var cleanedAny = false
+            for alarm in currentAlarms where pendingDeletes.contains(alarm.uuid) && !allScheduleUUIDs.contains(alarm.uuid) {
+                light.alarms.delete(alarm)
+                cleanedAny = true
+            }
+            if cleanedAny {
+                fullTableLights.remove(light.id)
+                return
+            }
+            // If every ready bulb has been refreshed and none still hold these deleted UUIDs, prune them.
+            let readyRefreshed = readyLights.filter { $0.alarms.lastRefreshed != nil }
+            if !readyRefreshed.isEmpty, readyRefreshed.count == lights.count {
+                let stillOnAnyBulb = Set(readyRefreshed.flatMap { $0.alarms.alarms.map(\.uuid) })
+                let pruned = pendingDeletes.intersection(stillOnAnyBulb)
+                if pruned != pendingDeletes {
+                    updateSettings { $0.deletedRepeatingSlotUUIDs = pruned }
+                }
+            }
+        }
+
+        guard !settings.repeatingBulbSchedules.isEmpty else { return }
+
+        let now = Date()
+        let enabledSchedules = settings.repeatingBulbSchedules.filter(\.isEnabled)
+
+        let nonRepeatingCount = currentAlarms.filter { !allScheduleUUIDs.contains($0.uuid) }.count
+        let slotBudget = max(0, Self.maxSlotsPerBulb - nonRepeatingCount)
+
+        var desiredPlan: [(scheduleID: UUID, fireAt: Date)] = []
+        if !enabledSchedules.isEmpty, slotBudget > 0 {
+            let perScheduleDates = enabledSchedules.map { $0.upcomingOccurrences(count: slotBudget, from: now) }
+            for dayIndex in 0..<slotBudget {
+                for (scheduleIndex, schedule) in enabledSchedules.enumerated() {
+                    guard desiredPlan.count < slotBudget else { break }
+                    let dates = perScheduleDates[scheduleIndex]
+                    if dayIndex < dates.count {
+                        desiredPlan.append((schedule.id, dates[dayIndex]))
+                    }
+                }
+                if desiredPlan.count >= slotBudget { break }
+            }
+        }
+
+        var keptAlarmIDs = Set<UInt16>()
+        var missingPlan: [(scheduleID: UUID, fireAt: Date)] = []
+
+        for entry in desiredPlan {
+            guard let schedule = enabledSchedules.first(where: { $0.id == entry.scheduleID }) else { continue }
+            if let existing = currentAlarms.first(where: {
+                $0.isEnabled
+                    && !keptAlarmIDs.contains($0.id)
+                    && schedule.slotUUIDs.contains($0.uuid)
+                    && abs($0.fireAt.timeIntervalSince(entry.fireAt)) < 90
+            }) {
+                keptAlarmIDs.insert(existing.id)
+            } else {
+                missingPlan.append(entry)
+            }
+        }
+
+        var deletedCount = 0
+        for alarm in currentAlarms where allScheduleUUIDs.contains(alarm.uuid) && !keptAlarmIDs.contains(alarm.id) {
+            light.alarms.delete(alarm)
+            deletedCount += 1
+        }
+        if deletedCount > 0 {
+            fullTableLights.remove(light.id)
+        }
+
+        guard !fullTableLights.contains(light.id) else { return }
+
+        var usedSlots = currentAlarms.count - deletedCount
+        var newUUIDsBySchedule: [UUID: [UUID]] = [:]
+
+        for entry in missingPlan {
+            guard usedSlots < Self.maxSlotsPerBulb else { break }
+            guard let schedule = enabledSchedules.first(where: { $0.id == entry.scheduleID }) else { continue }
+            let alarm = makeAlarm(for: schedule, fireAt: entry.fireAt, light: light)
+            newUUIDsBySchedule[schedule.id, default: []].append(alarm.uuid)
+            light.alarms.create(alarm, silentOnFull: true)
+            usedSlots += 1
+        }
+
+        if !newUUIDsBySchedule.isEmpty {
+            updateSettings { settings in
+                for index in settings.repeatingBulbSchedules.indices {
+                    let id = settings.repeatingBulbSchedules[index].id
+                    if let added = newUUIDsBySchedule[id] {
+                        settings.repeatingBulbSchedules[index].slotUUIDs.formUnion(added)
+                    }
+                }
+            }
+        }
+    }
+
+    private func makeAlarm(for schedule: RepeatingBulbSchedule, fireAt: Date, light: HueLight) -> HueAlarm {
+        let action: HueAlarm.Action
+        if schedule.turnOn {
+            let mireds = HueWire.clampMireds(ColorMath.mireds(fromKelvin: schedule.warmthKelvin), max: light.maxMireds)
+            action = HueAlarm.lightStateAction(
+                on: true,
+                brightness: schedule.brightness,
+                color: .ct(mireds: mireds),
+                transition: schedule.fadeSeconds > 0 ? schedule.fadeSeconds : nil
+            )
+        } else {
+            action = HueAlarm.lightStateAction(on: false, transition: schedule.fadeSeconds > 0 ? schedule.fadeSeconds : nil)
+        }
+        return HueAlarm.make(name: schedule.name, fireAt: fireAt, action: action, enabled: true)
     }
 
     /// Latest line of the storage self-test per light (Diagnostics).
@@ -316,21 +654,10 @@ final class AppModel: ObservableObject, SchedulerContext {
         appEffects.cancel(light: light)
         sleepTimers.cancel(.light(light.id))
         central.forget(light)
-        // Drop references so a user scene doesn't keep a dead entry and a schedule that targeted
-        // only this light doesn't silently become "all lights" (empty targets).
+        // Drop dead entries from user scenes; schedules always stay linked to all bulbs.
         for index in scenes.indices where scenes[index].kind == .user {
             scenes[index].states.removeValue(forKey: light.id)
         }
-        var schedulesChanged = false
-        for index in schedules.indices where schedules[index].targets.contains(light.id) {
-            schedules[index].targets.remove(light.id)
-            if schedules[index].targets.isEmpty {
-                schedules[index].isEnabled = false
-                hueLog("Schedule “\(schedules[index].name)” disabled — its only light was forgotten", level: .warning)
-            }
-            schedulesChanged = true
-        }
-        if schedulesChanged { scheduler.schedulesDidChange() }
         if selection == .light(light.id) { selection = .allLights }
     }
 

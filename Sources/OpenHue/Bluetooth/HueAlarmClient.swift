@@ -31,6 +31,8 @@ final class HueAlarmClient: ObservableObject {
     /// Writes a request to the characteristic (set by `HueLight`).
     var send: ((Data) -> Void)?
     var log: ((String, DebugLog.Level) -> Void)?
+    /// Called when a `silentOnFull` create is refused by the bulb (e.g. 9-slot table full).
+    var onTableFull: (() -> Void)?
     var clock: () -> Date = { Date() }
     var timeout: TimeInterval = 6
 
@@ -38,7 +40,7 @@ final class HueAlarmClient: ObservableObject {
         enum Kind: Equatable {
             case list
             case detail(UInt16)
-            case write(id: UInt16, name: String)
+            case write(id: UInt16, name: String, silentOnFull: Bool)
             case delete(UInt16)
         }
         let kind: Kind
@@ -76,8 +78,8 @@ final class HueAlarmClient: ObservableObject {
     }
 
     /// Writes a brand-new alarm (fresh UUID, slot `0xFFFF`). Experimental: the bulb assigns the id.
-    func create(_ alarm: HueAlarm) {
-        write(alarm, id: HueAlarm.Request.createID, label: "create")
+    func create(_ alarm: HueAlarm, silentOnFull: Bool = false) {
+        write(alarm, id: HueAlarm.Request.createID, label: "create", silentOnFull: silentOnFull)
     }
 
     /// Rewrites an existing alarm in place (time, action, name).
@@ -90,11 +92,11 @@ final class HueAlarmClient: ObservableObject {
         enqueue(Request(kind: .delete(alarm.id), data: HueAlarm.Request.delete(alarm.id)))
     }
 
-    private func write(_ alarm: HueAlarm, id: UInt16, label: String) {
+    private func write(_ alarm: HueAlarm, id: UInt16, label: String, silentOnFull: Bool = false) {
         let data = HueAlarm.Request.write(alarm, id: id)
         log?("\(label) “\(alarm.name)” (slot \(id == HueAlarm.Request.createID ? "new" : String(id))): \(data.hexString)", .info)
         status = .busy("Writing “\(alarm.name)”…")
-        enqueue(Request(kind: .write(id: id, name: alarm.name), data: data))
+        enqueue(Request(kind: .write(id: id, name: alarm.name, silentOnFull: silentOnFull), data: data))
     }
 
     /// The characteristic isn't on this bulb.
@@ -161,15 +163,28 @@ final class HueAlarmClient: ObservableObject {
             pendingDetailIDs.remove(id)
             if pendingDetailIDs.isEmpty { finishRefresh() }
 
-        case .write(let id, let name):
+        case .write(let id, let name, let silentOnFull):
             guard let ack = HueAlarm.parseAck(data) else { return fail("Unreadable write acknowledgement (\(data.hexString))") }
             if ack.status == 0 {
                 let slot = ack.id.map(String.init) ?? "?"
                 let message = id == HueAlarm.Request.createID ? "Created “\(name)” in slot \(slot)" : "Saved “\(name)”"
                 log?(message + " (\(data.hexString))", .info)
                 lastOutcome = Outcome(message: message, isError: false, at: clock())
-                status = .idle
                 refresh()
+                if !refreshing { status = .idle }
+            } else if silentOnFull && ack.status == 3 {
+                let message = "Bulb table full for “\(name)” (status 3, \(data.hexString)) — stopping pre-load"
+                log?(message, .info)
+                queue.removeAll {
+                    if case .write(_, _, true) = $0.kind { return true }
+                    return false
+                }
+                onTableFull?()
+                refresh()
+                if !refreshing { status = .idle }
+            } else if silentOnFull {
+                log?("Skipped pre-load “\(name)” (status \(ack.status), \(data.hexString))", .info)
+                if !refreshing { status = .idle }
             } else {
                 let message = "Bulb refused “\(name)” (status \(ack.status), \(data.hexString))"
                 log?(message, .warning)
@@ -183,8 +198,8 @@ final class HueAlarmClient: ObservableObject {
                 log?("deleted alarm \(id)", .info)
                 lastOutcome = Outcome(message: "Deleted", isError: false, at: clock())
                 alarms.removeAll { $0.id == id }
-                status = .idle
                 refresh()
+                if !refreshing { status = .idle }
             } else {
                 fail("Delete of alarm \(id) refused (status \(ack.status))")
             }

@@ -55,9 +55,7 @@ struct SchedulesView: View {
                     } header: {
                         Text("On this Mac")
                     }
-                    ForEach(model.lights) { light in
-                        OnBulbAlarmsSection(light: light)
-                    }
+                    LinkedOnBulbAlarmsSection()
                 }
             }
         }

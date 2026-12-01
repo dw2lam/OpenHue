@@ -196,6 +196,87 @@ struct Schedule: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
+/// Logical daily on-bulb schedule whose upcoming occurrences are pre-loaded into bulb alarm slots.
+struct RepeatingBulbSchedule: Codable, Identifiable, Equatable, Hashable {
+    var id: UUID = UUID()
+    var name: String
+    var hour: Int
+    var minute: Int
+    var turnOn: Bool
+    var brightness: UInt8
+    var warmthKelvin: Double
+    var fadeSeconds: TimeInterval
+    var isEnabled: Bool = true
+    /// All `HueAlarm.uuid`s created for this logical schedule across bulbs.
+    var slotUUIDs: Set<UUID> = []
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        hour: Int,
+        minute: Int,
+        turnOn: Bool,
+        brightness: UInt8,
+        warmthKelvin: Double,
+        fadeSeconds: TimeInterval,
+        isEnabled: Bool = true,
+        slotUUIDs: Set<UUID> = []
+    ) {
+        self.id = id
+        self.name = name
+        self.hour = hour
+        self.minute = minute
+        self.turnOn = turnOn
+        self.brightness = brightness
+        self.warmthKelvin = warmthKelvin
+        self.fadeSeconds = fadeSeconds
+        self.isEnabled = isEnabled
+        self.slotUUIDs = slotUUIDs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, hour, minute, turnOn, brightness, warmthKelvin, fadeSeconds, isEnabled, slotUUIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        hour = try c.decode(Int.self, forKey: .hour)
+        minute = try c.decode(Int.self, forKey: .minute)
+        turnOn = try c.decode(Bool.self, forKey: .turnOn)
+        brightness = try c.decode(UInt8.self, forKey: .brightness)
+        warmthKelvin = try c.decode(Double.self, forKey: .warmthKelvin)
+        fadeSeconds = try c.decode(TimeInterval.self, forKey: .fadeSeconds)
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        slotUUIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .slotUUIDs) ?? []
+    }
+
+    /// Returns `count` consecutive local-time fire-start `Date`s (`targetTime - fadeSeconds`, matching
+    /// `HueAlarm.fireAt`) for `hour:minute` whose fire-start time is strictly after `now`.
+    func upcomingOccurrences(count: Int, from now: Date = Date(), calendar: Calendar = .current) -> [Date] {
+        guard count > 0 else { return [] }
+        let fade = max(0, fadeSeconds)
+        let startOfToday = calendar.startOfDay(for: now)
+        var results: [Date] = []
+        results.reserveCapacity(count)
+
+        let maxOffset = count + 365
+        for dayOffset in 0..<maxOffset {
+            guard let day = calendar.date(byAdding: .day, value: dayOffset, to: startOfToday),
+                  let targetTime = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) else {
+                continue
+            }
+            let fireStart = targetTime.addingTimeInterval(-fade)
+            if fireStart > now.addingTimeInterval(10) {
+                results.append(fireStart)
+                if results.count == count { break }
+            }
+        }
+        return results
+    }
+}
+
 // MARK: - Settings
 
 struct WakeMacSetting: Codable, Equatable, Hashable {
@@ -223,6 +304,10 @@ struct AppSettings: Codable, Equatable {
     var keepMacAwakeForSleepTimers: Bool = true
     /// On-bulb alarms (by their UUID) that OpenHue re-arms for the next day after they fire.
     var repeatingBulbAlarms: Set<UUID> = []
+    /// Logical daily on-bulb schedules pre-loaded across multiple days on bulbs.
+    var repeatingBulbSchedules: [RepeatingBulbSchedule] = []
+    /// Slot UUIDs from deleted repeating schedules, pending cleanup on any bulb that was offline.
+    var deletedRepeatingSlotUUIDs: Set<UUID> = []
 
     init() {}
 
@@ -240,6 +325,8 @@ struct AppSettings: Codable, Equatable {
         sleepTimerFadeSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .sleepTimerFadeSeconds) ?? sleepTimerFadeSeconds
         keepMacAwakeForSleepTimers = try c.decodeIfPresent(Bool.self, forKey: .keepMacAwakeForSleepTimers) ?? keepMacAwakeForSleepTimers
         repeatingBulbAlarms = try c.decodeIfPresent(Set<UUID>.self, forKey: .repeatingBulbAlarms) ?? repeatingBulbAlarms
+        repeatingBulbSchedules = try c.decodeIfPresent([RepeatingBulbSchedule].self, forKey: .repeatingBulbSchedules) ?? repeatingBulbSchedules
+        deletedRepeatingSlotUUIDs = try c.decodeIfPresent(Set<UUID>.self, forKey: .deletedRepeatingSlotUUIDs) ?? deletedRepeatingSlotUUIDs
     }
 }
 
